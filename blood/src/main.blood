@@ -1,0 +1,300 @@
+/// The command line.
+namespace seek
+
+const NAME: str = "blood"
+const BATCH: u64 = 32
+const USAGE: str = """
+    usage:
+      seek index --root <dir> [--index <file>] [--max-file-size <bytes>] [--json]
+      seek search --query <text> [--top-k <n>] [--index <file>] [--json]
+      seek status [--index <file>] [--json]
+      seek benchmark [--iterations <n>] [--top-k <n>] [--index <file>] [--json]
+    """
+
+pub struct UsageError { pub message: str }
+
+/// A failure to report to the user.
+pub struct Failure { pub message: str }
+
+pub struct Options {
+    pub command: str
+    pub root: Option<str> = .None
+    pub query: Option<str> = .None
+    pub index: str = ".seek/blood.idx"
+    pub max_file_size: u64 = 1_048_576
+    pub top_k: u64 = 10
+    pub iterations: u64 = 200
+    pub json: bool = false
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let options = parse_options(std.os.args())?
+        match options.command {
+            "index" => run_index(options)?
+            "search" => run_search(options)?
+            "status" => run_status(options)?
+            _ => run_benchmark(options)?
+        }
+        0
+    } catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("seek: $message\n$USAGE")
+            2
+        }
+        Failure { message } => report(message)
+        ServiceError { message } => report(message)
+        BadIndex {} => report("not a valid index")
+        std.sys.IoError { path, kind } => report("$path: ${kind.message()}")
+    }
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("seek: $message")
+    1
+}
+
+priv fn allows(command: str, flag: str) -> bool fails { UsageError } {
+    match command {
+        "index" => flag == "--root" || flag == "--index" || flag == "--max-file-size"
+        "search" => flag == "--query" || flag == "--top-k" || flag == "--index"
+        "status" => flag == "--index"
+        "benchmark" => flag == "--iterations" || flag == "--top-k" || flag == "--index"
+        _ => fail UsageError { message: "unknown command $command" }
+    }
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
+    if args.is_empty() { fail UsageError { message: "missing command" } }
+    let options = Options { command: args[0].clone() }
+    allows(options.command, "")?
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--json" {
+            options.json = true
+            continue
+        }
+        if !allows(options.command, flag)? { fail UsageError { message: "unknown option $flag" } }
+        if i == args.len() { fail UsageError { message: "$flag needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        match flag {
+            "--root" => options.root = .Some(value)
+            "--query" => options.query = .Some(value)
+            "--index" => options.index = value
+            "--max-file-size" => options.max_file_size = number(flag, value, 0)?
+            "--top-k" => options.top_k = number(flag, value, 1)?
+            _ => options.iterations = number(flag, value, 1)?
+        }
+    }
+    if options.command == "index" && options.root.is_none() { fail UsageError { message: "index needs --root" } }
+    if options.command == "search" && is_blank(options.query.clone() ?? "") {
+        fail UsageError { message: "search needs a non-empty --query" }
+    }
+    options
+}
+
+priv fn is_blank(text: str) -> bool {
+    for i in 0..text.len() { if !is_space(text.byte(i)) { return false } }
+    true
+}
+
+priv fn number(flag: str, value: str, least: u64) -> u64 fails { UsageError } {
+    let bad = UsageError { message: "$flag needs a whole number of at least $least" }
+    if value.is_empty() { fail bad }
+    for i in 0..value.len() { if value.byte(i) < '0' || value.byte(i) > '9' { fail bad } }
+    let n = std.num.parse_u64(value) catch { _ => fail bad }
+    if n < least { fail bad }
+    n
+}
+
+priv fn ms_since(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1_000_000.0
+}
+
+priv fn fixed(x: f64) -> str { std.text.fmt_f64_fixed(x, 6) }
+
+priv fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    put_json(mut out, text)
+    out.to_str() ?? ""
+}
+
+priv fn run_index(options: Options) needs { std.sys.Host } fails { std.sys.IoError, ServiceError, Failure } {
+    let total = std.sys.Clock.now()
+    let found = scan(options.root.clone() ?? "", options.max_file_size)?
+    let scan_ms = ms_since(total)
+
+    let start = std.sys.Clock.now()
+    let service_ms: f64 = 0.0
+    let index = Index { files: found.files, chunks: found.chunks, ..Index.empty() }
+    let first: u64 = 0
+    while first < index.chunks.len() {
+        let last = std.num.min(first + BATCH, index.chunks.len())
+        let inputs = Vec.with_capacity<Input>(BATCH)
+        for i in first..last {
+            inputs.push(Input {
+                id: "$i"
+                title: .Some(index.files[index.chunks[i].file.to_u64()].path.clone())
+                text: index.chunks[i].text.clone()
+            })
+        }
+        let response = embed(inputs)?
+        if first == 0 {
+            index.model = response.model.clone()
+            index.dimensions = response.dimensions
+            index.vectors = Vec.with_capacity<f32>(index.chunks.len() * response.dimensions)
+        } else if response.model != index.model || response.dimensions != index.dimensions {
+            fail Failure { message: "the embedding model changed while indexing" }
+        }
+        index.vectors.append_copy(response.vectors)
+        service_ms += response.service_ms
+        first = last
+    }
+    let embed_ms = ms_since(start)
+
+    let start_write = std.sys.Clock.now()
+    index.save(options.index)?
+    let write_ms = ms_since(start_write)
+    let total_ms = ms_since(total)
+
+    let files = index.files.len()
+    let chunks = index.chunks.len()
+    if options.json {
+        let out = "{\"implementation\":\"$NAME\",\"index\":${quote(options.index)},\"model\":${quote(index.model)},"
+        out.push("\"dimensions\":${index.dimensions},\"files_indexed\":$files,\"files_skipped\":${found.skipped},")
+        out.push("\"chunks\":$chunks,\"timing_ms\":{\"scan\":${fixed(scan_ms)},\"embed\":${fixed(embed_ms)},")
+        out.push("\"service\":${fixed(service_ms)},\"write\":${fixed(write_ms)},\"total\":${fixed(total_ms)}}}\n")
+        std.sys.Stdio.write_out(out)?
+    } else {
+        let time = std.text.fmt_f64_fixed(total_ms, 0)
+        std.sys.Stdio.write_out("Indexed $files files ($chunks chunks, ${found.skipped} skipped) in $time ms\n")?
+        std.sys.Stdio.write_out("Index: ${options.index}\n")?
+    }
+}
+
+priv fn run_search(options: Options) needs { std.sys.Host } fails { std.sys.IoError, BadIndex, ServiceError, Failure } {
+    let total = std.sys.Clock.now()
+    let query = options.query.clone() ?? ""
+    let index = Index.load(options.index)?
+    let load_ms = ms_since(total)
+
+    let embed_ms: f64 = 0.0
+    let service_ms: f64 = 0.0
+    let similarity_ms: f64 = 0.0
+    let ranking_ms: f64 = 0.0
+    let hits: Vec<Hit> = []
+    if !index.chunks.is_empty() {
+        let embed_start = std.sys.Clock.now()
+        let response = embed([Input { id: "q", title: .None, text: query.clone() }])?
+        embed_ms = ms_since(embed_start)
+        service_ms = response.service_ms
+        if response.model != index.model || response.dimensions != index.dimensions {
+            fail Failure { message: "the index was built with a different model" }
+        }
+        let similarity_start = std.sys.Clock.now()
+        let scores = similarity(index, response.vectors.view_of())
+        similarity_ms = ms_since(similarity_start)
+        let ranking_start = std.sys.Clock.now()
+        hits = rank(index, scores, options.top_k)
+        ranking_ms = ms_since(ranking_start)
+    }
+    let total_ms = ms_since(total)
+
+    let out = ""
+    if options.json { out.push("{\"implementation\":\"$NAME\",\"query\":${quote(query)},\"results\":[") }
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        let line = index.chunks[hit.chunk].line
+        let text = excerpt(index.chunks[hit.chunk].text)
+        let path = index.files[index.chunks[hit.chunk].file.to_u64()].path.clone()
+        if options.json {
+            let start = path.len()
+            while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+            if i > 0 { out.push(",") }
+            out.push("{\"rank\":${i + 1},\"path\":${quote(path)},\"name\":${quote(path[start..path.len()])},")
+            out.push("\"score\":${fixed(hit.score.to_f64())},\"line\":$line,\"excerpt\":${quote(text)}}")
+        } else {
+            out.push("${i + 1}. $path:$line  (${std.text.fmt_f64_fixed(hit.score.to_f64(), 4)})\n   $text\n")
+        }
+    }
+    if options.json {
+        out.push("],\"timing_ms\":{\"load\":${fixed(load_ms)},\"embed\":${fixed(embed_ms)},")
+        out.push("\"service\":${fixed(service_ms)},\"similarity\":${fixed(similarity_ms)},")
+        out.push("\"ranking\":${fixed(ranking_ms)},\"total\":${fixed(total_ms)}}}\n")
+    } else if hits.is_empty() {
+        out.push("No results\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn run_status(options: Options) needs { std.sys.Host } fails { std.sys.IoError, BadIndex } {
+    let exists = std.sys.Fs.exists(options.index)?
+    let index = if exists { Index.load(options.index)? } else { Index.empty() }
+    let bytes: u64 = if exists { std.sys.Fs.stat(options.index)?.len } else { 0 }
+    let service = healthy()
+    let files = index.files.len()
+    let chunks = index.chunks.len()
+    let out = ""
+    if options.json {
+        out.push("{\"implementation\":\"$NAME\",\"index\":${quote(options.index)},\"index_exists\":$exists,")
+        out.push("\"index_bytes\":$bytes,\"model\":${quote(index.model)},\"dimensions\":${index.dimensions},")
+        out.push("\"files\":$files,\"chunks\":$chunks,\"service_ok\":$service}\n")
+    } else {
+        if exists {
+            out.push("Index: ${options.index} ($files files, $chunks chunks, $bytes bytes)\n")
+            out.push("Model: ${index.model} (${index.dimensions} dimensions)\n")
+        } else {
+            out.push("Index: ${options.index} (not created yet)\n")
+        }
+        let state = if service { "ok" } else { "unavailable" }
+        out.push("Embedding service: $state\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Nearest-rank percentile of sorted, non-empty values.
+priv fn percentile(sorted: Vec<f64>, percent: u64) -> f64 { sorted[(sorted.len() * percent + 99) / 100 - 1] }
+
+priv fn run_benchmark(options: Options) needs { std.sys.Host } fails { std.sys.IoError, BadIndex, Failure } {
+    let start = std.sys.Clock.now()
+    let index = Index.load(options.index)?
+    let load_ms = ms_since(start)
+    let chunks = index.chunks.len()
+    if chunks == 0 { fail Failure { message: "the index is empty" } }
+
+    let similarity_times: Vec<f64> = []
+    let ranking_times: Vec<f64> = []
+    let checksum: f64 = 0.0
+    for i in 0..options.iterations {
+        let similarity_start = std.sys.Clock.now()
+        let scores = similarity(index, index.vector(i % chunks))
+        similarity_times.push(ms_since(similarity_start))
+        let ranking_start = std.sys.Clock.now()
+        let hits = rank(index, scores, options.top_k)
+        ranking_times.push(ms_since(ranking_start))
+        checksum += hits[0].score.to_f64()
+    }
+    similarity_times.sort()
+    ranking_times.sort()
+    let s50 = percentile(similarity_times, 50)
+    let s95 = percentile(similarity_times, 95)
+    let r50 = percentile(ranking_times, 50)
+    let r95 = percentile(ranking_times, 95)
+    let files = index.files.len()
+    let out = ""
+    if options.json {
+        out.push("{\"implementation\":\"$NAME\",\"iterations\":${options.iterations},\"files\":$files,")
+        out.push("\"chunks\":$chunks,\"dimensions\":${index.dimensions},\"load_ms\":${fixed(load_ms)},")
+        out.push("\"similarity_ms\":{\"p50\":${fixed(s50)},\"p95\":${fixed(s95)}},")
+        out.push("\"ranking_ms\":{\"p50\":${fixed(r50)},\"p95\":${fixed(r95)}},\"checksum\":${fixed(checksum)}}\n")
+    } else {
+        out.push("${options.iterations} searches over $chunks chunks in $files files\n")
+        out.push("Load:       ${std.text.fmt_f64_fixed(load_ms, 3)} ms\n")
+        out.push("Similarity: ${std.text.fmt_f64_fixed(s50, 3)} ms p50, ${std.text.fmt_f64_fixed(s95, 3)} ms p95\n")
+        out.push("Ranking:    ${std.text.fmt_f64_fixed(r50, 3)} ms p50, ${std.text.fmt_f64_fixed(r95, 3)} ms p95\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}

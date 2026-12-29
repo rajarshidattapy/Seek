@@ -1,0 +1,40 @@
+namespace seek
+
+priv fn lines_of(text: str) -> Vec<(u32, u64)> {
+    let chunks: Vec<Chunk> = []
+    chunk(text, 0, mut chunks)
+    let out: Vec<(u32, u64)> = []
+    for c in chunks { out.push((c.line, c.text.len())) }
+    out
+}
+
+test "lines are packed and numbered" {
+    let line = "x".repeat(599)
+    assert lines_of("$line\n$line\n$line\n$line\n$line\n") == [(1, 1199), (3, 1199), (5, 599)]
+}
+
+test "long lines are cut on character boundaries" {
+    let long = "é".repeat(700)
+    assert lines_of("a\n$long\nb\n") == [(1, 1), (2, 1200), (2, 200), (3, 1)]
+    assert lines_of("x$long") == [(1, 1199), (1, 202)]
+}
+
+test "blank text has no chunks" {
+    assert lines_of(" \n\t\n").is_empty()
+}
+
+test "extensions" {
+    assert is_candidate("a.MD") && is_candidate("a.b.rattle")
+    assert !is_candidate(".md") && !is_candidate("md") && !is_candidate("a.") && !is_candidate("a.exe")
+}
+
+test "dot handles a tail" {
+    let a: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+    assert dot(a.view_of(), a.view_of()) == 506.0
+}
+
+test "an excerpt collapses space and keeps characters whole" {
+    assert excerpt("a \n\t b") == "a b"
+    let long = "é".repeat(200)
+    assert excerpt("x$long").len() == 199
+}

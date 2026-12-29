@@ -1,0 +1,88 @@
+/// Scoring and ranking.
+namespace seek
+
+const EXCERPT_BYTES: u64 = 200
+
+@derive(Copy)
+pub struct Hit {
+    pub chunk: u64
+    pub score: f32
+}
+
+/// Dot product in 8 lanes, which the contract fixes so that every language gets the same bits.
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let sums = std.simd.f32x8.splat(0.0)
+    let whole = a.len() - a.len() % 8
+    let i: u64 = 0
+    while i < whole {
+        sums = sums + std.simd.f32x8.load_slice(a, i) * std.simd.f32x8.load_slice(b, i)
+        i += 8
+    }
+    let lanes = std.simd.f32x8.to_array(sums)
+    while i < a.len() {
+        lanes[i - whole] += a[i] * b[i]
+        i += 1
+    }
+    let sum: f32 = 0.0
+    for lane in lanes { sum += lane }
+    sum
+}
+
+/// The cosine similarity of every chunk to the query.
+pub fn similarity(index: Index, query: [f32]) -> Vec<f32> {
+    let query_norm = dot(query, query).sqrt()
+    let scores = Vec.with_capacity<f32>(index.chunks.len())
+    for i in 0..index.chunks.len() {
+        let vector = index.vector(i)
+        let norms = query_norm * dot(vector, vector).sqrt()
+        scores.push(if norms == 0.0 { 0.0 } else { dot(query, vector) / norms })
+    }
+    scores
+}
+
+/// The best chunk of each file, best file first.
+pub fn rank(index: Index, scores: Vec<f32>, top_k: u64) -> Vec<Hit> {
+    let best: Vec<Option<Hit>> = Vec.filled(index.files.len(), .None)
+    for chunk in 0..scores.len() {
+        let score = scores[chunk]
+        let file = index.chunks[chunk].file.to_u64()
+        let better = match best[file] {
+            .Some(hit) => score > hit.score
+            .None => true
+        }
+        if better { best[file] = .Some(Hit { chunk, score }) }
+    }
+    let hits = Vec.with_capacity<Hit>(best.len())
+    for slot in best { if slot is .Some(hit) { hits.push(hit) } }
+    hits.sort_unstable_by { a, b =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else {
+            // Files are stored in path order, so their numbers compare the way their paths do.
+            index.chunks[a.chunk].file.cmp(index.chunks[b.chunk].file)
+        }
+    }
+    hits.truncate(top_k)
+    hits
+}
+
+pub fn excerpt(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(EXCERPT_BYTES + 8)
+    let in_space = false
+    let i: u64 = 0
+    // Stops at a character boundary, so that `out` is always whole UTF-8.
+    while i < text.len() && (out.len() <= EXCERPT_BYTES || !text.is_char_boundary(i)) {
+        let c = text.byte(i)
+        if !is_space(c) {
+            out.push_byte(c)
+        } else if !in_space {
+            out.push_byte(' ')
+        }
+        in_space = is_space(c)
+        i += 1
+    }
+    let all = out.to_str() ?? ""
+    all[0..prefix_end(all, 0, EXCERPT_BYTES)].clone()
+}

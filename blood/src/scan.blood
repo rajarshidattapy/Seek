@@ -1,0 +1,141 @@
+/// Finding files and cutting their text into chunks.
+namespace seek
+
+pub struct File {
+    pub path: str
+    pub size: u64
+}
+
+pub struct Chunk {
+    pub file: u32
+    pub line: u32
+    pub text: str
+}
+
+pub struct Scan {
+    pub files: Vec<File>
+    pub chunks: Vec<Chunk>
+    pub skipped: u64
+}
+
+const CHUNK_BYTES: u64 = 1200
+
+priv fn is_excluded(name: str) -> bool {
+    match name {
+        ".git" | "node_modules" | "target" | "build" | "dist" | ".venv" | "__pycache__" | ".seek" => true
+        _ => false
+    }
+}
+
+pub fn is_candidate(name: str) -> bool {
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    // `dot` is one past the last dot, so 0 means no dot and 1 means a name that starts with its only dot.
+    if dot < 2 { return false }
+    let extension = std.text.ascii_lower_str(name[dot..name.len()].clone())
+    match extension {
+        "txt" | "md" | "log" | "json" | "toml" | "yaml" | "yml" | "py" | "js" | "ts" => true
+        "rs" | "cpp" | "h" | "blood" | "rattle" => true
+        _ => false
+    }
+}
+
+/// Scans `root`, which must be readable. Files that cannot be used are only counted.
+pub fn scan(root: str, max_size: u64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    walk(root, "", mut paths)?
+    paths.sort()
+    let out = Scan { files: [], chunks: [], skipped: 0 }
+    for path in move paths {
+        let before = out.chunks.len()
+        let size: u64 = 0
+        if read_text(std.path.join(root, path), max_size, mut size) is .Some(text) {
+            chunk(text, out.files.len().to_u32(), mut out.chunks)
+        }
+        if out.chunks.len() == before {
+            out.skipped += 1
+        } else {
+            out.files.push(File { path, size })
+        }
+    }
+    out
+}
+
+priv fn walk(dir: str, parent: str, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The lossless listing leaves names that are not UTF-8 in `invalid`, which Seek ignores.
+    let listing = std.sys.Fs.list_lossless(dir)?
+    for entry in listing.entries {
+        // Symlinks and junctions have kinds of their own, so they are never followed.
+        match entry.kind {
+            .Dir => if !is_excluded(entry.name) {
+                // An unreadable subdirectory is ignored. Only the root must be readable.
+                let _ = try walk(std.path.join(dir, entry.name), "$parent${entry.name}/", mut paths)
+            }
+            .File => if is_candidate(entry.name) { paths.push("$parent${entry.name}") }
+            _ => {}
+        }
+    }
+}
+
+/// The normalised text, or `.None` if the file has to be skipped.
+priv fn read_text(path: str, max_size: u64, mut size: u64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        size = std.sys.Fs.stat(path)?.len
+        if size > max_size { return .None }
+        let text = std.sys.Fs.read_text(path)?
+        if std.bytes.of_str(text).contains(0) { return .None }
+        let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+        .Some(text[start..text.len()].clone().replace("\r\n", "\n"))
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+/// Where the longest prefix of at most `limit` bytes of `text[from..]` ends.
+pub fn prefix_end(text: str, from: u64, limit: u64) -> u64 {
+    if text.len() - from <= limit { text.len() } else { text.floor_char_boundary(from + limit) }
+}
+
+priv fn push_chunk(text: str, from: u64, to: u64, file: u32, line: u32, mut chunks: Vec<Chunk>) {
+    let start = from
+    let end = to
+    while start < end && is_space(text.byte(start)) { start += 1 }
+    while end > start && is_space(text.byte(end - 1)) { end -= 1 }
+    if start < end {
+        chunks.push(Chunk { file, line, text: text[start..end].clone() })
+    }
+}
+
+/// Appends the chunks of `text`.
+pub fn chunk(text: str, file: u32, mut chunks: Vec<Chunk>) {
+    // The pending chunk is text[start..at], and it begins on line `first`.
+    let start: u64 = 0
+    let at: u64 = 0
+    let first: u32 = 1
+    let number: u32 = 1
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        if end < text.len() { end += 1 }
+        if end - start > CHUNK_BYTES {
+            push_chunk(text, start, at, file, first, mut chunks)
+            start = at
+        }
+        if start == at { first = number }
+        if end - at > CHUNK_BYTES {
+            while at < end {
+                // A piece never runs past its line, because the rest of a line is cut only while longer.
+                let stop = if end - at <= CHUNK_BYTES { end } else { prefix_end(text, at, CHUNK_BYTES) }
+                push_chunk(text, at, stop, file, number, mut chunks)
+                at = stop
+            }
+            start = end
+        }
+        at = end
+        number += 1
+    }
+    push_chunk(text, start, at, file, first, mut chunks)
+}

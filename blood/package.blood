@@ -1,0 +1,6 @@
+/// Seek: a small local file search. docs/contract.md describes the behaviour.
+Package {
+    name: "seek"
+    src: "src"
+    entry: "seek.main"
+}

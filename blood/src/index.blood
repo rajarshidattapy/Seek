@@ -1,0 +1,103 @@
+/// The index and its file format.
+namespace seek
+
+pub struct Index {
+    pub dimensions: u64
+    pub model: str
+    pub files: Vec<File>
+    pub chunks: Vec<Chunk>
+    /// One vector after another.
+    pub vectors: Vec<f32>
+}
+
+/// The file is not an index, or is damaged.
+@derive(Copy)
+pub struct BadIndex {}
+
+const MAGIC: str = "SEEKIDX1"
+
+pub fn Index.empty() -> Index { Index { dimensions: 0, model: "", files: [], chunks: [], vectors: [] } }
+
+pub fn Index.vector(index: Index, chunk: u64) -> [f32] {
+    index.vectors.view_of()[chunk * index.dimensions..(chunk + 1) * index.dimensions]
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+pub fn Index.save(index: Index, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(index.vectors.len() * 4 + 65536)
+    out.push_str(MAGIC)
+    out.push_u32_le(index.dimensions.to_u32())
+    put_str(mut out, index.model)
+    out.push_u32_le(index.files.len().to_u32())
+    for file in index.files {
+        put_str(mut out, file.path)
+        out.push_u64_le(file.size)
+    }
+    out.push_u32_le(index.chunks.len().to_u32())
+    for chunk in index.chunks {
+        out.push_u32_le(chunk.file)
+        out.push_u32_le(chunk.line)
+        put_str(mut out, chunk.text)
+    }
+    for value in index.vectors { out.push_u32_le(value.to_bits()) }
+    // `std.path.parent` knows only `/`, so name the host's rules to get Windows paths right.
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn Index.load(path: str) -> Index needs { std.sys.Fs } fails { std.sys.IoError, BadIndex } {
+    let bytes = std.sys.Fs.read(path)?
+    decode(bytes)?
+}
+
+/// Takes the next `count` bytes and returns where they start.
+priv fn take(bytes: [u8], mut at: u64, count: u64) -> u64 fails { BadIndex } {
+    if count > bytes.len() - at { fail BadIndex {} }
+    let start = at
+    at += count
+    start
+}
+
+priv fn take_u32(bytes: [u8], mut at: u64) -> u32 fails { BadIndex } {
+    std.bytes.load_u32_le(bytes, take(bytes, mut at, 4)?)
+}
+
+priv fn take_str(bytes: [u8], mut at: u64) -> str fails { BadIndex } {
+    let length = take_u32(bytes, mut at)?.to_u64()
+    let start = take(bytes, mut at, length)?
+    std.text.from_utf8_slice(bytes[start..at]) catch { std.Malformed { .. } => fail BadIndex {} }
+}
+
+pub fn decode(bytes: [u8]) -> Index fails { BadIndex } {
+    let at: u64 = 0
+    let magic = take(bytes, mut at, MAGIC.len())?
+    if !bytes[magic..at].eq(std.bytes.of_str(MAGIC).view_of()) { fail BadIndex {} }
+    let index = Index.empty()
+    index.dimensions = take_u32(bytes, mut at)?.to_u64()
+    index.model = take_str(bytes, mut at)?
+    let files = take_u32(bytes, mut at)?
+    for _ in 0..files {
+        let path = take_str(bytes, mut at)?
+        let size = std.bytes.load_u64_le(bytes, take(bytes, mut at, 8)?)
+        index.files.push(File { path, size })
+    }
+    let chunks = take_u32(bytes, mut at)?
+    for _ in 0..chunks {
+        let file = take_u32(bytes, mut at)?
+        let line = take_u32(bytes, mut at)?
+        if file.to_u64() >= index.files.len() { fail BadIndex {} }
+        index.chunks.push(Chunk { file, line, text: take_str(bytes, mut at)? })
+    }
+    // Both factors fit in 32 bits, so this product cannot overflow.
+    let values = index.chunks.len() * index.dimensions
+    let rest = bytes.len() - at
+    if rest % 4 != 0 || rest / 4 != values { fail BadIndex {} }
+    index.vectors = Vec.with_capacity<f32>(values)
+    for i in 0..values { index.vectors.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, at + i * 4))) }
+    index
+}

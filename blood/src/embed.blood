@@ -1,0 +1,155 @@
+/// Client for the shared embedding service.
+namespace seek
+
+pub struct Input {
+    pub id: str
+    /// `.None` for a query, or the title of a document.
+    pub title: Option<str>
+    pub text: str
+}
+
+pub struct Response {
+    pub model: str
+    pub dimensions: u64
+    pub service_ms: f64
+    /// One vector after another.
+    pub vectors: Vec<f32>
+}
+
+pub struct ServiceError { pub message: str }
+
+priv fn put_json(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+}
+
+/// Embeds `inputs` with one request.
+pub fn embed(inputs: Vec<Input>) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Env } fails { ServiceError } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"inputs\":[")
+    for i in 0..inputs.len() {
+        let input = inputs.get_view(i) ?? fail ServiceError { message: "missing input" }
+        if i > 0 { body.push_byte(',') }
+        body.push_str("{\"id\":")
+        put_json(mut body, input.id)
+        match input.title {
+            .Some(title) => {
+                body.push_str(",\"type\":\"document\",\"title\":")
+                put_json(mut body, title)
+            }
+            .None => body.push_str(",\"type\":\"query\"")
+        }
+        body.push_str(",\"text\":")
+        put_json(mut body, input.text)
+        body.push_byte('}')
+    }
+    body.push_str("]}")
+    let reply = request("POST", "/v1/embeddings", body)?
+    decode_reply(inputs, reply) catch {
+        std.json.Bad { .. } => fail ServiceError { message: "invalid JSON from the embedding service" }
+        e => fail e
+    }
+}
+
+pub fn healthy() -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Env } {
+    (try request("GET", "/health", std.bytes.Bytes.new())).is_ok()
+}
+
+priv fn decode_reply(inputs: Vec<Input>, reply: std.bytes.Bytes) -> Response fails { std.json.Bad, ServiceError } {
+    let root = std.json.Cursor.new(reply.view_of())
+    let dimensions = root.field("dimensions")?.as_u64()?
+    let out = Response {
+        model: root.field("model")?.as_str()?
+        dimensions
+        service_ms: root.field("processing_ms")?.as_f64()?
+        vectors: Vec.with_capacity<f32>(inputs.len() * dimensions)
+    }
+    let data = root.field("data")?
+    let count: u64 = 0
+    while data.next_elem()? is .Some(item) {
+        if count >= inputs.len() || !item.field("id")?.as_str()?.eq(inputs[count].id) { fail unexpected() }
+        let values = item.field("embedding")?
+        while values.next_elem()? is .Some(value) { out.vectors.push(value.as_f64()?.to_f32()) }
+        count += 1
+        if out.vectors.len() != count * dimensions { fail unexpected() }
+    }
+    if count != inputs.len() || dimensions == 0 { fail unexpected() }
+    out
+}
+
+priv fn unexpected() -> ServiceError { ServiceError { message: "unexpected response from the embedding service" } }
+
+priv fn bad_url() -> ServiceError { ServiceError { message: "AI_SERVICE_URL must look like http://host:port" } }
+
+/// Sends one request and returns the body of a 200 response.
+priv fn request(method: str, path: str, body: std.bytes.Bytes) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Dns, std.sys.Env } fails { ServiceError } {
+    let url = std.sys.Env.var("AI_SERVICE_URL") ?? "http://127.0.0.1:8787"
+    if !url.starts_with("http://") { fail bad_url() }
+    let end = url.len()
+    while end > 7 && url.byte(end - 1) == '/' { end -= 1 }
+    let host = url[7..end]
+    if host.is_empty() || host.contains("/") { fail bad_url() }
+    let colon = host.find(":") ?? host.len()
+    let port: u64 = 80
+    if colon < host.len() {
+        port = std.num.parse_u64(host[colon + 1..host.len()]) catch { _ => fail bad_url() }
+    }
+    if port > 65535 { fail bad_url() }
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("$method $path HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\n")
+    out.push_str("Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body.view_of())
+    let reply = exchange(host[0..colon].clone(), port.to_u16(), out) catch {
+        std.sys.IoError { kind, .. } => fail ServiceError {
+            message: "cannot reach the embedding service at $url: ${kind.message()}"
+        }
+        _ => fail ServiceError { message: "cannot find the embedding service at $url" }
+    }
+
+    // `find` answers the end of the range when there is no match.
+    let split = std.bytes.find(reply.view_of(), 0, reply.len(), std.bytes.of_str("\r\n\r\n").view_of())
+    if split == reply.len() { fail ServiceError { message: "malformed service response" } }
+    let head = std.text.from_utf8_slice(reply.view_of()[0..split]) catch {
+        std.Malformed { .. } => fail ServiceError { message: "malformed service response" }
+    }
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    let status = if words.len() > 1 { words[1].clone() } else { "" }
+    if status != "200" { fail ServiceError { message: "embedding service returned status $status" } }
+    let length = ""
+    for line in lines {
+        let at = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..at], "content-length") {
+            length = line[at + 1..line.len()].trim()
+        }
+    }
+    let content = reply.view_of()[split + 4..reply.len()]
+    if length != "${content.len()}" { fail ServiceError { message: "incomplete service response" } }
+    let result = std.bytes.Bytes.with_capacity(content.len())
+    result.push_bytes(content)
+    result
+}
+
+/// Sends `message` and returns everything the server replies until it closes.
+priv fn exchange(host: str, port: u16, message: std.bytes.Bytes) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError, std.Malformed } {
+    let addresses = std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)?
+    let fd = connect_any(addresses)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, message.view_of())?
+    let reply = std.bytes.Bytes.with_capacity(65536)
+    while std.sys.Net.recv_upto(fd, mut reply, 1_048_576)? > 0 {}
+    reply
+}
+
+priv fn connect_any(addresses: Vec<std.sys.SocketAddr>) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let last = std.sys.IoError { kind: .NotFound, path: "" }
+    for address in addresses {
+        match (try std.sys.Net.connect(address, .None)) {
+            .Ok(fd) => return fd
+            .Err(e) => last = e
+        }
+    }
+    fail last
+}
