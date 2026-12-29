@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.20)
+project(seek CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+add_executable(seek src/main.cpp src/scan.cpp src/json.cpp src/embed.cpp src/index.cpp src/search.cpp)
+# Every implementation targets the same CPU level (AVX2), which is Blood's default.
+if(MSVC)
+  target_compile_options(seek PRIVATE /W4 /utf-8 /permissive- /arch:AVX2)
+  set_property(TARGET seek PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  target_compile_definitions(seek PRIVATE _CRT_SECURE_NO_WARNINGS)
+  target_link_libraries(seek PRIVATE ws2_32)
+else()
+  # The contract forbids fused multiply-add, which GCC would otherwise use where the CPU has it.
+  target_compile_options(seek PRIVATE -Wall -Wextra -O3 -march=x86-64-v3 -ffp-contract=off)
+endif()
+include(CheckIPOSupported)
+check_ipo_supported(RESULT ipo OUTPUT ipo_output)
+if(ipo)
+  set_property(TARGET seek PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
