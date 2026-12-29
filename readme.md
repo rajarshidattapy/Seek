@@ -11,7 +11,7 @@ This is a case study of blood vs rattle vs rust vs c++, on a file search app on 
 4) cpp/    -> has the same implementation in c++, because I believe it will be faster in c++.
 
 ### Others:
-- ai-service/ -> has the (EmbeddingGemma)(https://huggingface.co/google/embeddinggemma-300m) 300m parameter model from [huggingface](huggingface.co).
+- ai-service/ -> has the [EmbeddingGemma](https://huggingface.co/google/embeddinggemma-300m) 300m parameter model from [huggingface](huggingface.co).
 
 
 # Blog about findings:
