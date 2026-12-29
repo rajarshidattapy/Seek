@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.seek/
+/rust/target/
+/cpp/build/
+/cpp/build-*/
+/blood/build/
+/ai-service/service.log
+/ai-service/service.pid

@@ -3,7 +3,7 @@
 This is a case study of blood vs rattle vs rust vs c++, on a file search app on windows, powered by EmbeddingGemma.
 
 
-# File structure:
+### File structure:
 
 1) blood/ -> has the implementation of a local file search in [blood language](https://blood-lang.org/) by the [OpenCode team](https://github.com/anomalyco).
 2) rattle/ -> has the implementation of a local file search in [rattle language](https://blood-lang.org/) by the [Anthropic team](claude.ai).
@@ -14,9 +14,10 @@ This is a case study of blood vs rattle vs rust vs c++, on a file search app on 
 - ai-service/ -> has the [EmbeddingGemma](https://huggingface.co/google/embeddinggemma-300m) 300m parameter model from [huggingface](huggingface.co).
 
 
-# Blog about findings:
+### Blog about findings:
+
+https://rajarshiwrites.hashnode.dev/what-happens-when-four-programming-languages-build-the-same-ai-powered-file-search-engine
 
 
 
-
-# Results
+### Results

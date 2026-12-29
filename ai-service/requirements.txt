@@ -1,0 +1,4 @@
+# Install torch first, from the index that matches your hardware. See README.md.
+sentence-transformers>=5.1
+fastapi
+uvicorn
