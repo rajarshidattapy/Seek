@@ -1,0 +1,15 @@
+# Rolls the web service out to the cluster, three replicas at a time
+kind: Deployment
+metadata:
+  name: storefront
+spec:
+  replicas: 3
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    spec:
+      containers:
+        - name: web
+          image: registry.internal/storefront:1.8.2
+          ports: [{containerPort: 8080}]

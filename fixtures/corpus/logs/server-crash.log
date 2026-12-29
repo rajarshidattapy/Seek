@@ -1,0 +1,5 @@
+2025-02-03T04:12:07Z INFO  request id=8831 path=/checkout status=200 ms=41
+2025-02-03T04:12:09Z WARN  heap usage 94 percent
+2025-02-03T04:12:11Z ERROR allocation of 268435456 bytes failed
+2025-02-03T04:12:11Z FATAL process killed: out of memory
+2025-02-03T04:12:14Z INFO  supervisor restarted the server

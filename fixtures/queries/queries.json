@@ -1,0 +1,22 @@
+[
+  {"kind": "filename", "query": "budget-2025.txt", "relevant": ["notes/budget-2025.txt"]},
+  {"kind": "filename", "query": "thread_pool.h", "relevant": ["code/thread_pool.h", "code/thread_pool.cpp"]},
+  {"kind": "filename", "query": "database.toml", "relevant": ["config/database.toml"]},
+  {"kind": "filename", "query": "server-crash.log", "relevant": ["logs/server-crash.log"]},
+  {"kind": "concept", "query": "how to bake bread with natural yeast", "relevant": ["notes/sourdough-starter.md"]},
+  {"kind": "concept", "query": "saving money for unexpected expenses", "relevant": ["notes/budget-2025.txt"]},
+  {"kind": "concept", "query": "someone trying to guess a password", "relevant": ["logs/login-audit.log"]},
+  {"kind": "concept", "query": "why was the launch delayed", "relevant": ["notes/meeting-2025-03-14.md"]},
+  {"kind": "programming", "query": "exponential backoff when an operation fails", "relevant": ["code/retry.rs"]},
+  {"kind": "programming", "query": "run jobs on background threads", "relevant": ["code/thread_pool.h", "code/thread_pool.cpp"]},
+  {"kind": "programming", "query": "evict the least recently used item from a cache", "relevant": ["code/lru_cache.ts"]},
+  {"kind": "programming", "query": "look up a value in a sorted array in logarithmic time", "relevant": ["code/binary_search.py"]},
+  {"kind": "paper", "query": "papers about transformer architectures", "relevant": ["papers/attention-networks.md"]},
+  {"kind": "paper", "query": "leader election and replicated logs in distributed systems", "relevant": ["papers/consensus.md"]},
+  {"kind": "paper", "query": "reducing hallucinations with external knowledge", "relevant": ["papers/retrieval-augmented.md"]},
+  {"kind": "paper", "query": "residual connections in deep image classifiers", "relevant": ["papers/convolutional-vision.md"]},
+  {"kind": "synonym", "query": "CO2 effect on marine shellfish", "relevant": ["papers/ocean-acidification.md"]},
+  {"kind": "synonym", "query": "jogging training schedule", "relevant": ["notes/running-plan.md"]},
+  {"kind": "synonym", "query": "holiday itinerary in Portugal", "relevant": ["notes/lisbon-trip.txt"]},
+  {"kind": "synonym", "query": "the application ran out of RAM", "relevant": ["logs/server-crash.log"]}
+]
