@@ -1,0 +1,3 @@
+# Every implementation targets the same CPU level (AVX2), which is Blood's default.
+[build]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
