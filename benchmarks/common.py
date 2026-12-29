@@ -69,6 +69,12 @@ def stub_vector(kind, title, text):
     return _vectors[key]
 
 
+def checked_id(value):
+    """The only ids the contract allows are "q" and chunk numbers. Rebuilding them means that nothing from a
+    request is copied into a reply."""
+    return "q" if value == "q" else str(int(value))
+
+
 class Stub:
     """A context manager. `broken` makes it misbehave in the named way."""
 
@@ -90,14 +96,18 @@ class Stub:
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 inputs = json.loads(body.decode("utf-8"))["inputs"]
                 stub.requests.append(inputs)
+                try:
+                    ids = [checked_id(i["id"]) for i in inputs]
+                except ValueError:
+                    return self.reply(400, '{"detail":"bad id"}')
                 if stub.broken == "status":
                     return self.reply(500, '{"detail":"inference failed"}')
                 if stub.broken == "json":
                     return self.reply(200, '{"model":')
                 items = [
-                    f'{{"id":{json.dumps(i["id"])},"embedding":{stub_vector(i["type"], i.get("title"), i["text"])[1]},'
+                    f'{{"id":"{name}","embedding":{stub_vector(i["type"], i.get("title"), i["text"])[1]},'
                     f'"dimensions":{DIMENSIONS},"model":"{MODEL}"}}'
-                    for i in inputs
+                    for name, i in zip(ids, inputs)
                 ]
                 if stub.broken == "count":
                     items.pop()
