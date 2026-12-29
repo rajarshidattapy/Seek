@@ -67,12 +67,23 @@ def measure(program, *args, url="http://127.0.0.1:9", expect=0):
             _, status, usage = os.wait4(process.pid, 0)
             wall = time.perf_counter() - start
             process.returncode = os.waitstatus_to_exitcode(status)
-            cpu, peak = usage.ru_utime + usage.ru_stime, usage.ru_maxrss / 1024
+            # ru_maxrss would be wrong here: a child starts with the peak of the large Python process that
+            # forked it. peak_memory() measures it instead.
+            cpu, peak = usage.ru_utime + usage.ru_stime, None
         if process.returncode != expect:
             raise RuntimeError(f"{program} {args} exited with {process.returncode}")
         out.seek(0)
         text = out.read()
     return {"json": json.loads(text) if text else None, "wall": wall * 1000, "cpu": cpu * 1000, "peak": peak}
+
+
+def peak_memory(runs, program, *args, url):
+    """Peak memory in MiB: the median of `runs`, or on Linux one more run below the tiny `time` program."""
+    if WINDOWS:
+        return statistics.median(run["peak"] for run in runs)
+    command = ["/usr/bin/time", "-f", "%M", str(program), *map(str, args)]
+    result = subprocess.run(command, env={**os.environ, "AI_SERVICE_URL": url}, capture_output=True, check=True)
+    return int(result.stderr.split()[-1]) / 1024
 
 
 def p95(values):
@@ -156,6 +167,8 @@ def bench_index(chosen, results, temp):
             contents.add(index.read_bytes())
             if i >= len(chosen):
                 runs[name].append(run)
+        peaks = {name: peak_memory(runs[name], program, "index", "--root", root, "--index", temp / f"{name}.idx",
+                                   url=stub.url) for name, program in chosen.items()}
     if len(contents) != 1:
         raise RuntimeError("the implementations wrote different indexes")
     for name in chosen:
@@ -169,7 +182,7 @@ def bench_index(chosen, results, temp):
             "files_per_s": last["files_indexed"] / median(lambda run: run["json"]["timing_ms"]["scan"]) * 1000,
             "cpu_ms": median(lambda run: run["cpu"]),
             "cpu_percent": median(lambda run: run["cpu"] / run["wall"] * 100),
-            "peak_mib": median(lambda run: run["peak"]),
+            "peak_mib": peaks[name],
         }
 
 
@@ -188,6 +201,8 @@ def bench_search(chosen, results, temp):
     with Stub() as stub:
         for name, program in rounds(chosen, STARTS):
             outer[name].append(measure(program, "search", "--query", "a query", "--index", index, "--json", url=stub.url))
+        peaks = {name: peak_memory(outer[name], program, "search", "--query", "a query", "--index", index,
+                                   url=stub.url) for name, program in chosen.items()}
     for name in chosen:
         def median(pick):
             return statistics.median(pick(run) for run in inner[name])
@@ -198,7 +213,7 @@ def bench_search(chosen, results, temp):
             **{f"{part}_{p}_ms": median(lambda run: run[f"{part}_ms"][p])
                for part in ("similarity", "ranking") for p in ("p50", "p95")},
             "process_p50_ms": statistics.median(walls), "process_p95_ms": p95(walls),
-            "peak_mib": statistics.median(run["peak"] for run in outer[name]),
+            "peak_mib": peaks[name],
         }
 
 
@@ -247,21 +262,25 @@ def bench_ai(chosen, results, temp):
                 "batch32_p50_ms": statistics.median(batch), "documents_per_s": 32000 / statistics.median(batch)}
 
     queries = json.loads((REPO / "fixtures/queries/queries.json").read_text(encoding="utf-8"))
-    rankings = {}
-    for name, program in chosen.items():
-        index = temp / f"{name}-real.idx"
-        indexed = run_json(program, "index", "--root", REPO / "fixtures/corpus", "--index", index, url=AI_URL)
-        found, searches = [], []
-        for item in queries:
-            answer = run_json(program, "search", "--query", item["query"], "--index", index, url=AI_URL)
-            found.append([result["path"] for result in answer["results"]])
-            searches.append(answer["timing_ms"])
-        rankings[name] = found
+    indexed = {name: [] for name in chosen}
+    searched = {name: [] for name in chosen}
+    rankings = {name: [] for name in chosen}
+    # Programs take turns, so that changes in GPU clock speed affect all of them alike.
+    for name, program in rounds(chosen, 3):
+        answer = run_json(program, "index", "--root", REPO / "fixtures/corpus", "--index", temp / f"{name}-real.idx",
+                          url=AI_URL)
+        indexed[name].append(answer["timing_ms"])
+    for turn, (name, program) in enumerate(rounds(chosen, len(queries))):
+        text = queries[turn // len(chosen)]["query"]
+        answer = run_json(program, "search", "--query", text, "--index", temp / f"{name}-real.idx", url=AI_URL)
+        rankings[name].append([result["path"] for result in answer["results"]])
+        searched[name].append(answer["timing_ms"])
+    for name in chosen:
         results[name]["ai"] = {
-            "index_ms": indexed["timing_ms"]["total"],
-            "index_client_ms": indexed["timing_ms"]["embed"] - indexed["timing_ms"]["service"],
-            "search_p50_ms": statistics.median(s["total"] for s in searches),
-            "search_client_p50_ms": statistics.median(s["embed"] - s["service"] for s in searches),
+            "index_ms": statistics.median(t["total"] for t in indexed[name]),
+            "index_client_ms": statistics.median(t["embed"] - t["service"] for t in indexed[name]),
+            "search_p50_ms": statistics.median(t["total"] for t in searched[name]),
+            "search_client_p50_ms": statistics.median(t["embed"] - t["service"] for t in searched[name]),
         }
     if any(ranking != rankings[next(iter(chosen))] for ranking in rankings.values()):
         print("NOTE: rankings with the real model differ between implementations")
@@ -278,8 +297,8 @@ def quality(queries, rankings):
         for k in (1, 3, 5):
             hits = len(relevant & set(paths[:k]))
             row |= {f"recall@{k}": hits / len(relevant), f"precision@{k}": hits / k}
-        for group in (item["kind"], "all"):
-            rows.setdefault(group, []).append(row)
+        rows.setdefault(item["kind"], []).append(row)
+    rows["all"] = [row for group in list(rows.values()) for row in group]
     return {group: {key: statistics.mean(row[key] for row in group_rows) for key in group_rows[0]}
             for group, group_rows in rows.items()}
 

@@ -62,7 +62,7 @@ def stub_vector(kind, title, text):
     key = f"{kind}\0{title}\0{text}"
     if key not in _vectors:
         rng = random.Random(hashlib.sha256(key.encode()).digest())
-        raw = [rng.gauss(0, 1) for _ in range(DIMENSIONS)]
+        raw = struct.unpack(f"<{DIMENSIONS}h", rng.randbytes(2 * DIMENSIONS))
         norm = math.sqrt(sum(x * x for x in raw))
         vector = struct.unpack(f"<{DIMENSIONS}f", struct.pack(f"<{DIMENSIONS}f", *(x / norm for x in raw)))
         _vectors[key] = (vector, json.dumps(vector))
